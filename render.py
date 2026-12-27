@@ -7,9 +7,11 @@ import bpy #blender API
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-HDRI = ROOT / "data" / "hdri" / "autumn_park_2k.exr"
-OUT = ROOT / "output" / "test.png"
-
+HDRI_DIR = ROOT / "data" / "hdri" 
+OUT_EXR = ROOT / "output" / "ground_truth" / "exr" 
+OUT_PNG = ROOT / "output" / "ground_truth" / "png"
+OUT_EXR.mkdir(parents=True, exist_ok=True)              #map als ze onbestaand/ parents=True (ook parent mappen), exist_ok=True (als bestaat, doe niets)
+OUT_PNG.mkdir(parents=True, exist_ok=True)              #import van Path
 
 #LEGE SCENE
 bpy.ops.wm.read_factory_settings(use_empty=True) #maak een bestand aan met een lege scène.
@@ -51,15 +53,52 @@ scene.world = world
 world.use_nodes = True # zet het nodeschema aan
 nodes = world.node_tree.nodes # alle blokjes in het schema
 env = nodes.new("ShaderNodeTexEnvironment") # voeg het ontbrekende blokje
-env.image = bpy.data.images.load(str(HDRI))
 world.node_tree.links.new(env.outputs["Color"], nodes["Background"].inputs["Color"]) #verbind draadje kleur HDRI -> kleur Background
 
-# RENDEREN
+# RENDER-INSTELLINGEN
 scene.render.engine = "CYCLES"
 scene.cycles.samples = 64 #64 samples per pixel
+scene.cycles.seed = 0 #opnieuw renderen = zelfde beeld
 scene.render.resolution_x = 768
 scene.render.resolution_y = 432
-scene.view_settings.view_transform = "Standard" 
-scene.render.image_settings.file_format = "PNG"
-scene.render.filepath = str(OUT)
-bpy.ops.render.render(write_still=True) #render en sla op in OUT
+scene.view_settings.view_transform = "Standard" #gewone sRGB-gamma voor de PNG. De EXR blijft lineair.
+
+# GPU gebruiken (RTX 4060 Ti via OptiX), anders rendert Cycles op de CPU
+prefs = bpy.context.preferences.addons["cycles"].preferences
+prefs.compute_device_type = "OPTIX"
+prefs.get_devices() #lijst met beschikbare apparaten opvullen
+for device in prefs.devices:
+    device.use = True
+scene.cycles.device = "GPU"
+
+# ALLE HDRI'S RENDEREN
+hdris = sorted(HDRI_DIR.glob("*.exr")) #.glob() iterator die filtert op bestanden/mappen
+
+for i, hdri in enumerate(hdris, 1): #index, HDRI en index start met 1 ipv 0
+    print(f"[{i}/{len(hdris)}] {hdri.name}") #[3/10] kiara_1_dawn_2k.exr in terminal
+
+    # HDRI wisselen
+    oud = env.image #HDRI vorige loop
+    env.image = bpy.data.images.load(str(hdri)) #nieuwe image toevoegen aan RAM 
+    env.image.colorspace_settings.name = "Linear Rec.709" #HDR-data is lineair: geen gamma toepassen (.jpg wordt door een gamma curve gehaald (niet lineair))
+    if oud is not None:
+        bpy.data.images.remove(oud) #vorige HDRI uit geheugen (neemt veel plaats in)
+
+    bpy.ops.render.render() #renderen, maar nog NIET opslaan -> resultaat zit in "Render Result"
+    resultaat = bpy.data.images["Render Result"]
+    settings = scene.render.image_settings
+
+    # 1) EXR: 32-bit float, lineaire waarden (ook > 1.0), lossless compressie
+    settings.file_format = "OPEN_EXR"
+    settings.color_depth = "32"
+    settings.color_mode = "RGB"
+    settings.exr_codec = "ZIP" #ZIP = lossless compressie
+    resultaat.save_render(filepath=str(OUT_EXR / f"{hdri.stem}.exr"), scene=scene) #.stem = naam zonder .exr
+
+    # 2) PNG: 8-bit, met view transform (sRGB), afgekapt op 0..255
+    settings.file_format = "PNG"
+    settings.color_depth = "8"
+    settings.color_mode = "RGB"
+    resultaat.save_render(filepath=str(OUT_PNG / f"{hdri.stem}.png"), scene=scene)
+
+print(f"Klaar: {len(hdris)} HDRI's gerenderd naar {OUT_EXR.parent}")
